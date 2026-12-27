@@ -23,7 +23,8 @@ enum {
     SIDE_B = 1,
     MAX_EVENTS = 4,
     BUF_CAP = 64 * 1024,
-    PIPE_CAP = 512 * 1024,  // Increased for sustained streaming
+    PIPE_CAP = 64 * 1024,          // 64 KiB per direction to stay well under fs.pipe-user-pages-soft
+    SPLICE_MAX_LOOPS = 8,          // Drain bursts up to 8x pipe_cap per wakeup without starving peers
 };
 
 struct LureEpollConnection {
@@ -94,8 +95,16 @@ static void set_tcp_opts(int fd) {
     (void)setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
 }
 
+static size_t configure_pipe_cap(int pipe_write_fd) {
+    int cap = fcntl(pipe_write_fd, F_SETPIPE_SZ, PIPE_CAP);
+    if (cap <= 0) {
+        cap = fcntl(pipe_write_fd, F_GETPIPE_SZ);
+    }
+    return (cap > 0) ? (size_t)cap : (size_t)4096;
+}
+
 static inline uint32_t side_events(const struct LureEpollConnection* conn, int side) {
-    uint32_t ev = EPOLLET | EPOLLERR | EPOLLHUP | EPOLLRDHUP;  // Always include EPOLLET for edge-triggered
+    uint32_t ev = EPOLLERR | EPOLLHUP | EPOLLRDHUP;
 
     if (side == SIDE_A) {
         // EPOLLIN: read from A if pipe has room and no EOF
@@ -153,31 +162,59 @@ static int splice_drain_pipe(int pipe_read, int dst_fd,
 }
 
 // Splice data from src_fd into pipe, then drain pipe to dst_fd.
+// Loops up to SPLICE_MAX_LOOPS while data flows and dst accepts writes so bursts
+// drain promptly without starving sibling slots on the same worker.
 // Updates *pipe_len with residual bytes in pipe and records logical chunk
 // ingress plus delivered bytes.
 // Returns 0 on success, -errno on error, sets *eof if src closed.
+static int splice_forward_cap(int src_fd, int pipe_write, int pipe_read, int dst_fd,
+                              size_t pipe_cap, size_t *pipe_len, int *eof,
+                              uint64_t *bytes_counter, uint64_t *chunks_counter)
+{
+    for (int iter = 0; iter < SPLICE_MAX_LOOPS; iter++) {
+        int made_progress = 0;
+
+        // Fill the pipe from src (only if pipe has room)
+        if (*pipe_len < pipe_cap && !*eof) {
+            ssize_t n = splice(src_fd, NULL, pipe_write, NULL,
+                               pipe_cap - *pipe_len,
+                               SPLICE_F_NONBLOCK | SPLICE_F_MOVE);
+            if (n > 0) {
+                *pipe_len += (size_t)n;
+                if (chunks_counter) {
+                    *chunks_counter += 1;
+                }
+                made_progress = 1;
+            } else if (n == 0) {
+                *eof = 1;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                return -errno;
+            }
+        }
+
+        size_t before_drain = *pipe_len;
+        int rc = splice_drain_pipe(pipe_read, dst_fd, pipe_len, bytes_counter);
+        if (rc < 0) {
+            return rc;
+        }
+
+        // Stop if src hit EAGAIN/EOF or dst backpressured (pipe did not empty).
+        if (!made_progress || *eof || *pipe_len > 0 || before_drain == 0) {
+            break;
+        }
+    }
+
+    return 0;
+}
+
 static int splice_forward(int src_fd, int pipe_write, int pipe_read, int dst_fd,
                           size_t *pipe_len, int *eof,
                           uint64_t *bytes_counter, uint64_t *chunks_counter)
 {
-    // Fill the pipe from src (only if pipe has room)
-    if (*pipe_len < PIPE_CAP && !*eof) {
-        ssize_t n = splice(src_fd, NULL, pipe_write, NULL,
-                           PIPE_CAP - *pipe_len,
-                           SPLICE_F_NONBLOCK | SPLICE_F_MOVE);
-        if (n > 0) {
-            *pipe_len += (size_t)n;
-            if (chunks_counter) {
-                *chunks_counter += 1;
-            }
-        } else if (n == 0) {
-            *eof = 1;
-        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            return -errno;
-        }
-    }
-
-    return splice_drain_pipe(pipe_read, dst_fd, pipe_len, bytes_counter);
+    return splice_forward_cap(
+        src_fd, pipe_write, pipe_read, dst_fd,
+        PIPE_CAP, pipe_len, eof, bytes_counter, chunks_counter
+    );
 }
 
 static int refresh_interest(struct LureEpollConnection* conn) {
@@ -597,9 +634,10 @@ void lure_epoll_connection_free(LureEpollConnection* conn) {
  * ════════════════════════════════════════════════════════════════════════════ */
 
 enum {
-    WORKER_MAX_SLOTS        = 4096,
-    WORKER_EPOLL_BATCH      = 64,
-    WORKER_STALL_TIMEOUT_MS = 60 * 1000,
+    WORKER_MAX_SLOTS              = 4096,
+    WORKER_EPOLL_BATCH            = 64,
+    WORKER_STALL_TIMEOUT_MS       = 300 * 1000, // 5 minutes idle/stall timeout
+    WORKER_STALE_SCAN_INTERVAL_MS = 5 * 1000,   // Run watchdog scan at most once every 5s
 };
 
 /* Slot key encoding in epoll_event.data.u64:
@@ -622,6 +660,8 @@ typedef struct {
     int    b2a_pipe[2];
     size_t a2b_pipe_len;
     size_t b2a_pipe_len;
+    size_t a2b_pipe_cap;
+    size_t b2a_pipe_cap;
 
     LureEpollLiveBytes *live;  /* Rust-allocated live counter region (may be NULL) */
     uint32_t flags;            /* per-submit behavior flags */
@@ -673,13 +713,13 @@ struct LureEpollWorker {
 /* ---- slot-level side_events and refresh_interest -------------------------- */
 
 static uint32_t wslot_side_events(const LureEpollSlot *s, int side) {
-    uint32_t ev = EPOLLET | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
+    uint32_t ev = EPOLLERR | EPOLLHUP | EPOLLRDHUP;
     if (side == SIDE_A) {
-        if (!s->eof_a && s->a2b_pipe_len < PIPE_CAP) ev |= EPOLLIN;
-        if (s->b2a_pipe_len > 0)                      ev |= EPOLLOUT;
+        if (!s->eof_a && s->a2b_pipe_len < s->a2b_pipe_cap) ev |= EPOLLIN;
+        if (s->b2a_pipe_len > 0)                             ev |= EPOLLOUT;
     } else {
-        if (!s->eof_b && s->b2a_pipe_len < PIPE_CAP)  ev |= EPOLLIN;
-        if (s->a2b_pipe_len > 0)                       ev |= EPOLLOUT;
+        if (!s->eof_b && s->b2a_pipe_len < s->b2a_pipe_cap)  ev |= EPOLLIN;
+        if (s->a2b_pipe_len > 0)                             ev |= EPOLLOUT;
     }
     return ev;
 }
@@ -702,6 +742,24 @@ static void wslot_refresh_interest(LureEpollWorker *w, uint32_t idx) {
 
 /* ---- wslot_release: complete or error a slot and return it to free list --- */
 
+static void write_done_frame(int fd, const LureEpollDone *done) {
+    for (int attempt = 0; attempt < 32; attempt++) {
+        ssize_t n = write(fd, done, sizeof(*done));
+        if (n == (ssize_t)sizeof(*done)) {
+            return;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct timespec ts = { 0, 1000000 }; /* 1 ms */
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        return;
+    }
+}
+
 static void wslot_release(LureEpollWorker *w, uint32_t idx, int32_t result) {
     LureEpollSlot *s = &w->slots[idx];
 
@@ -714,7 +772,7 @@ static void wslot_release(LureEpollWorker *w, uint32_t idx, int32_t result) {
     done.c2s_chunks = s->live ? s->live->c2s_chunks : 0;
     done.s2c_chunks = s->live ? s->live->s2c_chunks : 0;
     done.result     = result;
-    (void)write(w->done_pipe_write, &done, sizeof(done));
+    write_done_frame(w->done_pipe_write, &done);
 
     /* Remove FDs from epoll and close. */
     if (s->fd_a >= 0) {
@@ -785,8 +843,8 @@ static void wsubmit_now(LureEpollWorker *w, int fd_a, int fd_b, uint64_t conn_id
     if (pipe2(s->a2b_pipe, O_NONBLOCK | O_CLOEXEC) < 0) { err = errno; goto fail; }
     if (pipe2(s->b2a_pipe, O_NONBLOCK | O_CLOEXEC) < 0) { err = errno; goto fail; }
 
-    (void)fcntl(s->a2b_pipe[1], F_SETPIPE_SZ, PIPE_CAP);
-    (void)fcntl(s->b2a_pipe[1], F_SETPIPE_SZ, PIPE_CAP);
+    s->a2b_pipe_cap = configure_pipe_cap(s->a2b_pipe[1]);
+    s->b2a_pipe_cap = configure_pipe_cap(s->b2a_pipe[1]);
 
     (void)set_nonblocking(fd_a);
     (void)set_nonblocking(fd_b);
@@ -796,7 +854,7 @@ static void wsubmit_now(LureEpollWorker *w, int fd_a, int fd_b, uint64_t conn_id
     {
         uint64_t key_a   = ((uint64_t)idx << 1) | SIDE_A;
         uint64_t key_b   = ((uint64_t)idx << 1) | SIDE_B;
-        uint32_t init_ev = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLET;
+        uint32_t init_ev = EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
 
@@ -861,15 +919,15 @@ static void wslot_process_event(LureEpollWorker *w, uint32_t idx,
     if (want_read) {
         int rc;
         if (side == SIDE_A) {
-            rc = splice_forward(s->fd_a, s->a2b_pipe[1], s->a2b_pipe[0],
-                                s->fd_b, &s->a2b_pipe_len, &s->eof_a,
-                                s->live ? &s->live->c2s_bytes : NULL,
-                                s->live ? &s->live->c2s_chunks : NULL);
+            rc = splice_forward_cap(s->fd_a, s->a2b_pipe[1], s->a2b_pipe[0],
+                                    s->fd_b, s->a2b_pipe_cap, &s->a2b_pipe_len, &s->eof_a,
+                                    s->live ? &s->live->c2s_bytes : NULL,
+                                    s->live ? &s->live->c2s_chunks : NULL);
         } else {
-            rc = splice_forward(s->fd_b, s->b2a_pipe[1], s->b2a_pipe[0],
-                                s->fd_a, &s->b2a_pipe_len, &s->eof_b,
-                                s->live ? &s->live->s2c_bytes : NULL,
-                                s->live ? &s->live->s2c_chunks : NULL);
+            rc = splice_forward_cap(s->fd_b, s->b2a_pipe[1], s->b2a_pipe[0],
+                                    s->fd_a, s->b2a_pipe_cap, &s->b2a_pipe_len, &s->eof_b,
+                                    s->live ? &s->live->s2c_bytes : NULL,
+                                    s->live ? &s->live->s2c_chunks : NULL);
         }
         if (rc < 0) {
             wslot_release(w, idx, rc);
@@ -905,10 +963,10 @@ static void wslot_process_event(LureEpollWorker *w, uint32_t idx,
         }
     }
 
-    if (s->hup_a && !s->eof_a && s->a2b_pipe_len < PIPE_CAP) {
-        int rc = splice_forward(
+    if (s->hup_a && !s->eof_a && s->a2b_pipe_len < s->a2b_pipe_cap) {
+        int rc = splice_forward_cap(
             s->fd_a, s->a2b_pipe[1], s->a2b_pipe[0],
-            s->fd_b, &s->a2b_pipe_len, &s->eof_a,
+            s->fd_b, s->a2b_pipe_cap, &s->a2b_pipe_len, &s->eof_a,
             s->live ? &s->live->c2s_bytes : NULL,
             s->live ? &s->live->c2s_chunks : NULL
         );
@@ -917,10 +975,10 @@ static void wslot_process_event(LureEpollWorker *w, uint32_t idx,
             return;
         }
     }
-    if (s->hup_b && !s->eof_b && s->b2a_pipe_len < PIPE_CAP) {
-        int rc = splice_forward(
+    if (s->hup_b && !s->eof_b && s->b2a_pipe_len < s->b2a_pipe_cap) {
+        int rc = splice_forward_cap(
             s->fd_b, s->b2a_pipe[1], s->b2a_pipe[0],
-            s->fd_a, &s->b2a_pipe_len, &s->eof_b,
+            s->fd_a, s->b2a_pipe_cap, &s->b2a_pipe_len, &s->eof_b,
             s->live ? &s->live->s2c_bytes : NULL,
             s->live ? &s->live->s2c_chunks : NULL
         );
@@ -933,9 +991,9 @@ static void wslot_process_event(LureEpollWorker *w, uint32_t idx,
     /* Re-probe HUP sides after any drain so a peer that closed after writing
      * its final bytes is observed as EOF as soon as the pipe empties. */
     if (s->hup_a && !s->eof_a && s->a2b_pipe_len == 0) {
-        int rc = splice_forward(
+        int rc = splice_forward_cap(
             s->fd_a, s->a2b_pipe[1], s->a2b_pipe[0],
-            s->fd_b, &s->a2b_pipe_len, &s->eof_a,
+            s->fd_b, s->a2b_pipe_cap, &s->a2b_pipe_len, &s->eof_a,
             s->live ? &s->live->c2s_bytes : NULL,
             s->live ? &s->live->c2s_chunks : NULL
         );
@@ -945,9 +1003,9 @@ static void wslot_process_event(LureEpollWorker *w, uint32_t idx,
         }
     }
     if (s->hup_b && !s->eof_b && s->b2a_pipe_len == 0) {
-        int rc = splice_forward(
+        int rc = splice_forward_cap(
             s->fd_b, s->b2a_pipe[1], s->b2a_pipe[0],
-            s->fd_a, &s->b2a_pipe_len, &s->eof_b,
+            s->fd_a, s->b2a_pipe_cap, &s->b2a_pipe_len, &s->eof_b,
             s->live ? &s->live->s2c_bytes : NULL,
             s->live ? &s->live->s2c_chunks : NULL
         );
@@ -1046,6 +1104,7 @@ static void scan_stale_slots(LureEpollWorker *w) {
 static void *worker_thread_main(void *arg) {
     LureEpollWorker *w = (LureEpollWorker *)arg;
     struct epoll_event events[WORKER_EPOLL_BATCH];
+    uint64_t last_scan_ms = monotonic_ms();
 
     for (;;) {
         if (__atomic_load_n(&w->shutdown, __ATOMIC_ACQUIRE) &&
@@ -1053,7 +1112,7 @@ static void *worker_thread_main(void *arg) {
             break;
         }
 
-        int n = epoll_wait(w->epoll_fd, events, WORKER_EPOLL_BATCH, 5000);
+        int n = epoll_wait(w->epoll_fd, events, WORKER_EPOLL_BATCH, WORKER_STALE_SCAN_INTERVAL_MS);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -1078,7 +1137,11 @@ static void *worker_thread_main(void *arg) {
             }
         }
 
-        scan_stale_slots(w);
+        uint64_t now_ms = monotonic_ms();
+        if (now_ms >= last_scan_ms && (now_ms - last_scan_ms) >= WORKER_STALE_SCAN_INTERVAL_MS) {
+            scan_stale_slots(w);
+            last_scan_ms = now_ms;
+        }
     }
 
     return NULL;
